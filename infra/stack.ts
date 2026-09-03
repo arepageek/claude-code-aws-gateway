@@ -15,6 +15,7 @@ import * as route53_targets from 'aws-cdk-lib/aws-route53-targets';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
+import { addCloudFrontFront } from './cloudfront-front';
 
 export interface GatewayStackProps extends cdk.StackProps {
   desiredCount: number;
@@ -38,6 +39,12 @@ export interface GatewayStackProps extends cdk.StackProps {
   rdsIamAuth?: boolean;
   /** CIDR blocks allowed to reach the ALB (e.g. ["203.0.113.0/24"]). When unset, ALB is open to 0.0.0.0/0 */
   allowedCidrs?: string[];
+  /**
+   * Put CloudFront in front as the only entry point. Makes the ALB internal (never
+   * publicly routable) and reaches it through a CloudFront VPC origin.
+   * Supersedes `allowedCidrs`, which is ignored when this is set.
+   */
+  cloudfrontFront?: boolean;
 }
 
 export class GatewayStack extends cdk.Stack {
@@ -254,7 +261,8 @@ export class GatewayStack extends cdk.Stack {
         cluster,
         taskDefinition: taskDef,
         desiredCount: props.desiredCount,
-        publicLoadBalancer: true,
+        // CloudFront mode keeps the ALB internal; CloudFront reaches it via a VPC origin.
+        publicLoadBalancer: !props.cloudfrontFront,
         assignPublicIp: false,
         taskSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
         listenerPort: certificate ? 443 : 80,
@@ -273,8 +281,21 @@ export class GatewayStack extends cdk.Stack {
       unhealthyThresholdCount: 3,
     });
 
+    // CloudFront front door: internal ALB + VPC origin. Scopes the ALB security group
+    // itself, so the allowedCidrs branch below is skipped to avoid two conflicting
+    // SecurityGroupIngress overrides.
+    let frontDomain: string | undefined;
+    if (props.cloudfrontFront) {
+      const front = addCloudFrontFront(this, {
+        loadBalancer: service.loadBalancer,
+        originPort: certificate ? 443 : 80,
+        originHttps: !!certificate,
+      });
+      frontDomain = front.distribution.distributionDomainName;
+    }
+
     // ALB ingress restriction — replace default 0.0.0.0/0 with specific CIDRs
-    if (props.allowedCidrs && props.allowedCidrs.length > 0) {
+    if (!props.cloudfrontFront && props.allowedCidrs && props.allowedCidrs.length > 0) {
       const listenerPort = certificate ? 443 : 80;
       const cfnSg = service.loadBalancer.connections.securityGroups[0]
         .node.defaultChild as ec2.CfnSecurityGroup;
@@ -586,8 +607,9 @@ export class GatewayStack extends cdk.Stack {
     });
 
     // Outputs
-    const scheme = certificate ? 'https' : 'http';
-    const host = props.domainName || service.loadBalancer.loadBalancerDnsName;
+    const scheme = certificate || frontDomain ? 'https' : 'http';
+    const host =
+      props.domainName || frontDomain || service.loadBalancer.loadBalancerDnsName;
 
     new cdk.CfnOutput(this, 'GatewayUrl', {
       value: `${scheme}://${host}`,

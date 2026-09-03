@@ -39,4 +39,6 @@ new GatewayStack(app, stackName, {
   allowedCidrs: (envConfig.allowed_cidrs || [])
     .filter((e: any) => typeof e === 'string' || !e.expires || new Date(e.expires) > new Date())
     .map((e: any) => typeof e === 'string' ? e : e.cidr),
+  cloudfrontFront:
+    app.node.tryGetContext('cloudfrontFront') === 'true' || envConfig.cloudfront_front === true,
 });
