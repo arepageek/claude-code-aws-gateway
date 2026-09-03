@@ -485,7 +485,7 @@ pub async fn resolve_oidc_role(
 pub async fn messages(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-    Json(body): Json<request::AnthropicRequest>,
+    Json(mut body): Json<request::AnthropicRequest>,
 ) -> Response {
     let start = Instant::now();
     let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
@@ -684,6 +684,30 @@ pub async fn messages(
         .ok()
         .flatten()
         .unwrap_or_else(|| "enabled".to_string());
+
+    // ── mcpgov overlay: apply MCP/tool governance policy ──────────────────────
+    // Runs here because this is the last point where the request still owns its
+    // Anthropic-shaped `tools` array, and identity (`identity`, `team_id`) is already
+    // resolved. In observe/warn mode this only records; in enforce mode it strips
+    // denied tool definitions so the model never sees them. It never fails a request.
+    let mcpgov_ctx = crate::mcpgov::RequestContext {
+        user_identity: identity.user_identity.clone(),
+        team_id,
+        key_id: identity.key_id,
+        request_id: Some(request_id.clone()),
+    };
+    let mcpgov_outcome =
+        crate::mcpgov::enforce(&mut body.tools, &mut body.tool_choice, &mcpgov_ctx).await;
+    if !mcpgov_outcome.is_noop() {
+        tracing::info!(
+            request_id = %request_id,
+            removed = mcpgov_outcome.removed.len(),
+            flagged = mcpgov_outcome.flagged.len(),
+            tool_choice_reset = mcpgov_outcome.tool_choice_reset,
+            "mcpgov: tool policy applied"
+        );
+    }
+    // ──────────────────────────────────────────────────────────────────────────
 
     let (mut bedrock_model, mut bedrock_body, web_search_ctx) = request::translate(
         body,
