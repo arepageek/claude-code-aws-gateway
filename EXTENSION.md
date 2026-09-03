@@ -186,6 +186,62 @@ commit. `git rebase --onto` also works if you prefer to keep it as a series.
   `observe` + `allow` + `mcp_only`, so installing it changes no request behaviour. If its
   tables are missing or unreadable, it logs and allows rather than failing requests.
 
+## Deployment
+
+The CloudFront front door lives in a **separate commit** from the governance overlay,
+so it can be dropped independently when rebasing. It adds one new file
+(`infra/cloudfront-front.ts`) plus a prop, a conditional, and an output change in
+`infra/stack.ts`, and one line in `infra/app.ts`.
+
+Enable it per environment in `environments.json`:
+
+```json
+{ "prod": { "cloudfront_front": true } }
+```
+
+The ALB becomes `internal` and CloudFront reaches it via a VPC origin, so the load
+balancer is never publicly routable.
+
+Because the branch is not a published release, the image has to be built and pushed
+rather than pulled from GitHub Releases:
+
+```bash
+# 1. ECR repo (the stack looks it up, it does not create it)
+aws ecr create-repository --repository-name ccag \
+  --image-scanning-configuration scanOnPush=true --image-tag-mutability IMMUTABLE
+
+# 2. Build for arm64 (Fargate runs ARM64 here). --provenance=false keeps the
+#    manifest single-platform; the default buildx output is an OCI index with an
+#    extra unknown/unknown attestation entry.
+aws ecr get-login-password | docker login --username AWS --password-stdin <acct>.dkr.ecr.<region>.amazonaws.com
+docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
+  -f Dockerfile -t <acct>.dkr.ecr.<region>.amazonaws.com/ccag:<tag> --push .
+
+# 3. Deploy, pinned by digest (avoids no-op deploys when a tag moves)
+cd infra && ./deploy-mcpgov.sh
+```
+
+Use `Dockerfile`, not `Dockerfile.release` — the latter expects binaries prebuilt by
+CI in `build/${TARGETPLATFORM}/`.
+
+### Gotchas hit while deploying this
+
+* **The ALB security group must allow the CloudFront managed prefix list, not the VPC
+  CIDR.** Even with an internal ALB and a CloudFront ENI inside the VPC, traffic
+  presents CloudFront's public origin-facing addresses. A VPC-CIDR rule silently does
+  not match and every request 504s after the connection attempts time out. The prefix
+  list id is per-region; look it up with
+  `aws ec2 describe-managed-prefix-lists --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing`.
+* **EC2 rejects non-ASCII in security group rule descriptions** (allowed set is
+  `a-zA-Z0-9` and `_-:/()#,@[]+=&;{}!$*`). This fails stack creation late, after the
+  VPC is built, leaving the stack in `ROLLBACK_COMPLETE` — which must be deleted, not
+  updated, before retrying.
+* **A `ROLLBACK_COMPLETE` stack cannot be updated.** `aws cloudformation delete-stack`
+  then redeploy.
+* **RDS has `deletionProtection: true` and `removalPolicy: SNAPSHOT`.** `cdk destroy`
+  will not remove the database until protection is disabled manually, and it leaves a
+  snapshot behind that keeps costing storage.
+
 ## What is deliberately not implemented
 
 * **Response-side flagging in `warn` mode.** Warn records an audit event and logs; it
