@@ -209,14 +209,21 @@ mod tests {
         }
     }
 
-    // These exercise the singleton, so they must not run concurrently with each
-    // other. They are written to be order-independent by fully replacing state.
+    /// Serialises the tests in this module.
+    ///
+    /// They all replace the same process-wide cache, and cargo runs tests in parallel by
+    /// default, so without this each test can observe another's seed. That showed up as
+    /// intermittent failures rather than consistent ones, which is the worst kind.
+    /// Every test holds the guard for its whole body, not just across [`seed`].
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn seed(inner: Inner) {
         *CACHE.inner.write().await = inner;
     }
 
     #[tokio::test]
     async fn user_policy_beats_team_and_global() {
+        let _guard = TEST_LOCK.lock().await;
         let mut inner = Inner {
             global: Some(row("global", None, Mode::Observe)),
             ..Default::default()
@@ -249,6 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_identity_matches_case_insensitively() {
+        let _guard = TEST_LOCK.lock().await;
         let mut inner = Inner::default();
         inner.by_user.insert(
             "dev@example.com".into(),
@@ -265,6 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn take_unknown_returns_each_name_once() {
+        let _guard = TEST_LOCK.lock().await;
         seed(Inner::default()).await;
 
         let names = vec!["mcp__a__x".to_string(), "mcp__b__y".to_string()];

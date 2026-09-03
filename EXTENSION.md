@@ -74,8 +74,13 @@ Two edits inside `pub async fn messages`:
         key_id: identity.key_id,
         request_id: Some(request_id.clone()),
     };
-    let mcpgov_outcome =
-        crate::mcpgov::enforce(&mut body.tools, &mut body.tool_choice, &mcpgov_ctx).await;
+    let mcpgov_outcome = crate::mcpgov::enforce(
+        &mut body.tools,
+        &mut body.tool_choice,
+        &mut body.messages,
+        &mcpgov_ctx,
+    )
+    .await;
     if !mcpgov_outcome.is_noop() { /* tracing::info! ... */ }
     // ──────────────────────────────────────────────────────────────────────────
 ```
@@ -88,6 +93,40 @@ Two edits inside `pub async fn messages`:
 
 That window is stable by construction: it is the last point where the request still
 owns its Anthropic-shaped `tools` array.
+
+#### Why `messages` is passed too
+
+Enforcement has to police two surfaces, not one. This was found the hard way: with
+`context7` denied and the policy in `enforce`, the portal correctly reported blocks and
+the tool definition was correctly stripped — and Claude Code kept calling `context7`
+anyway.
+
+The reason is that a tool has two paths into a request:
+
+1. its **definition**, in `tools[]`, and
+2. its **prior use**, as a `tool_use` / `tool_result` pair in `messages[]`.
+
+Strip only the definition and the first turn is protected. But the model also learns the
+tool exists from the transcript, and will keep emitting `tool_use` blocks for it from
+that memory — the Anthropic API accepts those blocks rather than rejecting an undeclared
+name. The client then executes the call, because its MCP server is still connected
+locally. Worse, the leak is self-sustaining: after the first strip the client stops
+re-declaring the tool, so a policy that only reads `tools[]` finds nothing to act on and
+the session keeps working indefinitely.
+
+So the candidate set is the union of the declared names and the names found in the
+transcript, and `enforce` removes denied `tool_use` blocks along with the `tool_result`
+that answered them (both halves, or the API rejects the request for an unanswered call).
+A message emptied by that removal gets a placeholder text block, since empty `content` is
+also rejected. `observe` and `warn` leave the transcript byte-identical.
+
+Doing this request-side is what keeps the overlay small: intercepting `tool_use` on the
+way *back* would mean reassembling `partial_json` deltas and forking the streaming and
+non-streaming response builders.
+
+Only declared names feed the catalog. A name in the transcript proves a past call, not a
+currently connected server, so recording it would resurrect catalog entries for tools a
+developer has since removed.
 
 ### 2. `src/api/mod.rs` — mount the routes
 
@@ -247,11 +286,10 @@ CI in `build/${TARGETPLATFORM}/`.
 * **Response-side flagging in `warn` mode.** Warn records an audit event and logs; it
   does not add a response header, because that would mean touching both the streaming
   and non-streaming response builders. The audit log covers the use case.
-* **Invocation-level policy.** Enforcement filters tool *definitions*, not tool *calls*
-  with specific arguments. Definition filtering means the model never sees a forbidden
-  tool, which works identically in streaming and non-streaming mode and needs no
-  `partial_json` accumulator. Argument-level rules are what AgentCore Gateway's Cedar
-  policies do, and are the natural home for that if the AgentCore phase goes ahead.
+* **Argument-level policy.** Rules match tool *names*, not call *arguments*: you can deny
+  `mcp__github__create_issue`, not "create_issue except in repo X". Argument-level rules
+  are what AgentCore Gateway's Cedar policies do, and are the natural home for that if
+  the AgentCore phase goes ahead.
 * **Client-side policy distribution.** Generating `managed-settings.json` /
   `managed-mcp.json` from the same policy is a later phase; it only affects what the
   developer *sees*, not what is enforced.

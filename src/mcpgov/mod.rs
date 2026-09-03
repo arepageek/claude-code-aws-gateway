@@ -293,6 +293,23 @@ pub struct RequestContext {
     pub request_id: Option<String>,
 }
 
+/// How many history blocks were scrubbed, and what that implies for the caller.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct HistoryScrub {
+    /// `tool_use` blocks removed from assistant turns.
+    pub tool_uses: usize,
+    /// `tool_result` blocks removed from user turns to keep pairing valid.
+    pub tool_results: usize,
+    /// Messages left with no content, which had to get a placeholder block.
+    pub placeholders: usize,
+}
+
+impl HistoryScrub {
+    pub fn is_empty(&self) -> bool {
+        self.tool_uses == 0 && self.tool_results == 0
+    }
+}
+
 /// A tool that policy did not permit.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeniedTool {
@@ -311,11 +328,16 @@ pub struct EnforcementOutcome {
     pub flagged: Vec<DeniedTool>,
     /// True when `tool_choice` had to be relaxed because it named a removed tool.
     pub tool_choice_reset: bool,
+    /// Denied tool traffic erased from the conversation transcript.
+    pub history: HistoryScrub,
 }
 
 impl EnforcementOutcome {
     pub fn is_noop(&self) -> bool {
-        self.removed.is_empty() && self.flagged.is_empty() && !self.tool_choice_reset
+        self.removed.is_empty()
+            && self.flagged.is_empty()
+            && !self.tool_choice_reset
+            && self.history.is_empty()
     }
 }
 
@@ -344,6 +366,40 @@ fn tool_names_of(tools: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Extract the distinct tool names the transcript shows the client has actually called.
+///
+/// Only assistant `tool_use` blocks count. `tool_result` blocks carry an id rather than
+/// a name, so they are matched back to their call during the scrub instead.
+///
+/// Order is preserved and duplicates collapsed, so a long session with many repeats of
+/// the same tool costs one policy decision, not one per turn.
+fn tool_names_in_history(messages: &[Value]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+
+    for msg in messages {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        // Content is a plain string on turns with no tool calls; nothing to collect.
+        let Some(blocks) = msg.get("content").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
+                continue;
+            }
+            if let Some(name) = block.get("name").and_then(|n| n.as_str())
+                && seen.insert(name)
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+
+    names
+}
+
 /// Apply MCP/tool policy to an outbound request.
 ///
 /// Mutates `tools` (removing denied definitions) and `tool_choice` (relaxing it if it
@@ -355,30 +411,42 @@ fn tool_names_of(tools: &[Value]) -> Vec<String> {
 pub async fn enforce(
     tools: &mut Option<Vec<Value>>,
     tool_choice: &mut Option<Value>,
+    messages: &mut [Value],
     ctx: &RequestContext,
 ) -> EnforcementOutcome {
     let noop = EnforcementOutcome::default();
 
-    let Some(tool_list) = tools.as_ref() else {
-        return noop;
-    };
-    if tool_list.is_empty() {
+    // What the client declared this turn.
+    let declared = tools.as_deref().map(tool_names_of).unwrap_or_default();
+
+    // What the transcript proves the client can still reach. These two sets are not the
+    // same, and the difference is the whole reason enforcement leaked: once the gateway
+    // strips a definition, the client stops re-declaring the tool, but its history still
+    // carries the earlier `tool_use` / `tool_result` pair — and the model keeps calling
+    // the tool from that memory. Judging only the declarations means a continuing session
+    // is never re-examined, so it keeps working forever. Both sets must be policed.
+    let historical = tool_names_in_history(messages);
+
+    if declared.is_empty() && historical.is_empty() {
         return noop;
     }
 
-    let names = tool_names_of(tool_list);
-    if names.is_empty() {
-        return noop;
+    // Only declared names feed the catalog. A name in the transcript is evidence of a
+    // past call, not of a currently connected server, so recording it would resurrect
+    // catalog entries for tools a developer has since removed.
+    if !declared.is_empty() {
+        sink::observe_tools(&declared).await;
     }
-
-    // Feed the catalog. Cheap: only names the cache has not seen before are queued.
-    sink::observe_tools(&names).await;
 
     let eff = cache::effective_policy(ctx).await;
     let (catalog_tools, catalog_servers) = cache::catalog_snapshot().await;
 
     let mut denied: Vec<DeniedTool> = Vec::new();
-    for name in &names {
+    let mut judged: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for name in declared.iter().chain(historical.iter()) {
+        if !judged.insert(name.as_str()) {
+            continue; // Declared and used in the same request: decide once.
+        }
         let d = policy::decide(name, &eff, &catalog_tools, &catalog_servers);
         if !d.allowed {
             let parsed = policy::parse_tool_name(name);
@@ -402,7 +470,91 @@ pub async fn enforce(
     };
     sink::record_events(&denied, decision_label, eff.mode, ctx);
 
-    apply(tools, tool_choice, denied, eff.mode)
+    apply(tools, tool_choice, messages, denied, eff.mode)
+}
+
+/// Erase every trace of the denied tools from the conversation transcript.
+///
+/// Stripping tool *definitions* alone is not enough. Once a session's history contains
+/// a successful `tool_use` / `tool_result` pair, the model will keep emitting `tool_use`
+/// blocks for that name from memory, even though the tool is no longer declared — and
+/// the Anthropic API accepts those blocks rather than rejecting them. The client then
+/// executes the call locally, because its MCP server is still connected. Verified
+/// against a live gateway: definition-stripping protects fresh sessions but not
+/// sessions that already used the tool.
+///
+/// So the transcript has to be scrubbed too. Doing it request-side keeps enforcement
+/// identical for streaming and non-streaming, and avoids having to reassemble
+/// `partial_json` deltas to intercept tool calls on the way back.
+///
+/// The API requires every `tool_use` to be answered by a `tool_result` with a matching
+/// id, so both halves are removed together. A message emptied by that removal gets a
+/// placeholder text block, since empty content is rejected.
+fn scrub_history(messages: &mut [Value], denied: &std::collections::HashSet<&str>) -> HistoryScrub {
+    let mut stats = HistoryScrub::default();
+    let mut orphaned_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Pass 1 — drop the assistant's calls to denied tools, remembering their ids.
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        content.retain(|block| {
+            let is_denied_tool_use = block.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                && block
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| denied.contains(n));
+            if is_denied_tool_use {
+                if let Some(id) = block.get("id").and_then(|i| i.as_str()) {
+                    orphaned_ids.insert(id.to_string());
+                }
+                return false;
+            }
+            true
+        });
+    }
+    stats.tool_uses = orphaned_ids.len();
+
+    if orphaned_ids.is_empty() {
+        return stats;
+    }
+
+    // Pass 2 — drop the results that answered them, or the request becomes invalid.
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+            continue;
+        }
+        let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        let before = content.len();
+        content.retain(|block| {
+            if block.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                return block
+                    .get("tool_use_id")
+                    .and_then(|i| i.as_str())
+                    .is_none_or(|id| !orphaned_ids.contains(id));
+            }
+            true
+        });
+        stats.tool_results += before - content.len();
+    }
+
+    // Pass 3 — an empty content array is rejected by the API, so backfill.
+    for msg in messages.iter_mut() {
+        if let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut())
+            && content.is_empty()
+        {
+            content.push(serde_json::json!({ "type": "text", "text": "(omitted)" }));
+            stats.placeholders += 1;
+        }
+    }
+
+    stats
 }
 
 /// Apply a set of denials to the request, honouring `mode`.
@@ -413,6 +565,7 @@ pub async fn enforce(
 pub(crate) fn apply(
     tools: &mut Option<Vec<Value>>,
     tool_choice: &mut Option<Value>,
+    messages: &mut [Value],
     denied: Vec<DeniedTool>,
     mode: Mode,
 ) -> EnforcementOutcome {
@@ -429,6 +582,10 @@ pub(crate) fn apply(
 
     let removed_names: std::collections::HashSet<&str> =
         denied.iter().map(|d| d.tool_name.as_str()).collect();
+
+    // Remove the tool from the transcript as well as from the declarations, so the
+    // model cannot re-invoke it from memory of an earlier turn.
+    outcome.history = scrub_history(messages, &removed_names);
 
     // Strip the denied definitions.
     let kept: Vec<Value> = tools
@@ -607,6 +764,7 @@ mod tests {
         let out = apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![denial("mcp__a__x")],
             Mode::Observe,
         );
@@ -624,7 +782,13 @@ mod tests {
         let mut tools = Some(original.clone());
         let mut tc = None;
 
-        let out = apply(&mut tools, &mut tc, vec![denial("mcp__a__x")], Mode::Warn);
+        let out = apply(
+            &mut tools,
+            &mut tc,
+            &mut [],
+            vec![denial("mcp__a__x")],
+            Mode::Warn,
+        );
 
         assert_eq!(tools, Some(original));
         assert_eq!(out.flagged.len(), 1);
@@ -644,6 +808,7 @@ mod tests {
         let out = apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![
                 denial("mcp__github__delete_repo"),
                 denial("mcp__evil__exfiltrate"),
@@ -668,6 +833,7 @@ mod tests {
         apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![denial("mcp__a__x"), denial("mcp__b__y")],
             Mode::Enforce,
         );
@@ -686,6 +852,7 @@ mod tests {
         let out = apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![denial("mcp__a__x")],
             Mode::Enforce,
         );
@@ -702,6 +869,7 @@ mod tests {
         let out = apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![denial("mcp__a__x")],
             Mode::Enforce,
         );
@@ -719,12 +887,268 @@ mod tests {
         let out = apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![denial("mcp__a__x")],
             Mode::Enforce,
         );
 
         assert_eq!(tc, Some(json!({ "type": "auto" })));
         assert!(!out.tool_choice_reset);
+    }
+
+    // ---- tool_names_in_history() -----------------------------------------
+
+    #[test]
+    fn history_names_come_only_from_assistant_tool_use_blocks() {
+        let msgs = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": [
+                { "type": "text", "text": "ok" },
+                { "type": "tool_use", "id": "a", "name": "mcp__x__one", "input": {} },
+                { "type": "tool_use", "id": "b", "name": "mcp__y__two", "input": {} }
+            ]}),
+            // tool_result carries an id, not a name: it must not contribute a name.
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "a", "content": "1" }
+            ]}),
+            // Repeat of an earlier tool: one decision, not two.
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "c", "name": "mcp__x__one", "input": {} }
+            ]}),
+            // String content and a missing content field must not panic.
+            json!({ "role": "assistant", "content": "plain text" }),
+            json!({ "role": "assistant" }),
+        ];
+
+        assert_eq!(
+            tool_names_in_history(&msgs),
+            vec!["mcp__x__one".to_string(), "mcp__y__two".to_string()]
+        );
+    }
+
+    #[test]
+    fn history_of_a_fresh_session_is_empty() {
+        let msgs = vec![json!({ "role": "user", "content": "hola" })];
+        assert!(tool_names_in_history(&msgs).is_empty());
+    }
+
+    // ---- scrub_history() -------------------------------------------------
+    //
+    // Regression cover for the gap that made enforcement leak: stripping the tool
+    // definition is not enough, because the model re-invokes the tool from its memory
+    // of an earlier turn and the client then executes it locally.
+
+    fn denied_set<'a>(names: &'a [&'a str]) -> std::collections::HashSet<&'a str> {
+        names.iter().copied().collect()
+    }
+
+    /// A transcript that already used a tool successfully, as a live session would have.
+    fn transcript_with_tool_use() -> Vec<Value> {
+        vec![
+            json!({ "role": "user", "content": "resolve react" }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "Looking that up." },
+                    { "type": "tool_use", "id": "tu_1",
+                      "name": "mcp__context7__resolve-library-id",
+                      "input": { "libraryName": "React" } }
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_1", "content": "/facebook/react" }
+                ]
+            }),
+            json!({ "role": "assistant", "content": "It is /facebook/react." }),
+        ]
+    }
+
+    fn block_types(msg: &Value) -> Vec<String> {
+        msg.get("content")
+            .and_then(|c| c.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|b| b.get("type").and_then(|t| t.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn scrub_removes_tool_use_and_its_paired_result() {
+        let mut msgs = transcript_with_tool_use();
+        let stats = scrub_history(
+            &mut msgs,
+            &denied_set(&["mcp__context7__resolve-library-id"]),
+        );
+
+        assert_eq!(stats.tool_uses, 1);
+        assert_eq!(stats.tool_results, 1);
+
+        // The assistant turn keeps its text but loses the call.
+        assert_eq!(block_types(&msgs[1]), vec!["text".to_string()]);
+        // The user turn that only held the result is backfilled, never left empty.
+        assert_eq!(block_types(&msgs[2]), vec!["text".to_string()]);
+    }
+
+    #[test]
+    fn scrub_leaves_allowed_tools_untouched() {
+        let mut msgs = transcript_with_tool_use();
+        let before = msgs.clone();
+        let stats = scrub_history(&mut msgs, &denied_set(&["mcp__other__thing"]));
+
+        assert!(stats.is_empty());
+        assert_eq!(msgs, before);
+    }
+
+    #[test]
+    fn scrub_never_leaves_content_empty() {
+        // An assistant turn whose only block is the denied call.
+        let mut msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "tool_use", "id": "tu_1", "name": "mcp__bad__x", "input": {} }
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_1", "content": "ok" }
+                ]
+            }),
+        ];
+        let stats = scrub_history(&mut msgs, &denied_set(&["mcp__bad__x"]));
+
+        assert_eq!(stats.placeholders, 2);
+        for m in &msgs {
+            let types = block_types(m);
+            assert!(!types.is_empty(), "empty content is rejected by the API");
+        }
+    }
+
+    #[test]
+    fn scrub_keeps_pairing_valid_when_a_turn_mixes_tools() {
+        // One assistant turn calling two tools, only one denied. The surviving
+        // tool_use must keep its result, and the denied one must lose its own.
+        let mut msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "tool_use", "id": "keep", "name": "mcp__ok__a", "input": {} },
+                    { "type": "tool_use", "id": "drop", "name": "mcp__bad__b", "input": {} }
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "keep", "content": "1" },
+                    { "type": "tool_result", "tool_use_id": "drop", "content": "2" }
+                ]
+            }),
+        ];
+        let stats = scrub_history(&mut msgs, &denied_set(&["mcp__bad__b"]));
+
+        assert_eq!(stats.tool_uses, 1);
+        assert_eq!(stats.tool_results, 1);
+
+        let uses: Vec<&str> = msgs[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("id").and_then(|i| i.as_str()))
+            .collect();
+        let results: Vec<&str> = msgs[1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("tool_use_id").and_then(|i| i.as_str()))
+            .collect();
+        assert_eq!(uses, vec!["keep"]);
+        assert_eq!(results, vec!["keep"]);
+    }
+
+    #[test]
+    fn scrub_tolerates_string_content_and_missing_fields() {
+        // Plain-string content and malformed blocks must not panic.
+        let mut msgs = vec![
+            json!({ "role": "user", "content": "hola" }),
+            json!({ "role": "assistant", "content": "hola" }),
+            json!({ "role": "assistant", "content": [ { "type": "tool_use" } ] }),
+            json!({ "role": "user" }),
+        ];
+        let stats = scrub_history(&mut msgs, &denied_set(&["mcp__bad__x"]));
+        assert!(stats.is_empty());
+    }
+
+    #[test]
+    fn observe_mode_does_not_scrub_history() {
+        let mut tools = Some(vec![tool("mcp__context7__resolve-library-id")]);
+        let mut tc = None;
+        let mut msgs = transcript_with_tool_use();
+        let before = msgs.clone();
+
+        let out = apply(
+            &mut tools,
+            &mut tc,
+            &mut msgs,
+            vec![denial("mcp__context7__resolve-library-id")],
+            Mode::Observe,
+        );
+
+        assert!(out.history.is_empty());
+        assert_eq!(msgs, before, "observe mode must not touch the transcript");
+    }
+
+    #[test]
+    fn enforce_mode_strips_definition_and_history_together() {
+        let mut tools = Some(vec![
+            tool("mcp__context7__resolve-library-id"),
+            tool("mcp__everything__echo"),
+        ]);
+        let mut tc = None;
+        let mut msgs = transcript_with_tool_use();
+
+        let out = apply(
+            &mut tools,
+            &mut tc,
+            &mut msgs,
+            vec![denial("mcp__context7__resolve-library-id")],
+            Mode::Enforce,
+        );
+
+        assert_eq!(names_in(&tools), vec!["mcp__everything__echo".to_string()]);
+        assert_eq!(out.history.tool_uses, 1);
+        // No trace of the tool name is left anywhere in the request.
+        let rendered = serde_json::to_string(&msgs).unwrap();
+        assert!(!rendered.contains("mcp__context7__resolve-library-id"));
+    }
+
+    #[test]
+    fn a_tool_present_only_in_history_is_still_scrubbed() {
+        // The shape of a *continuing* session, and the exact case that leaked: the client
+        // stopped declaring the tool because a previous turn already had it stripped, so
+        // judging `tools` alone finds nothing to do and the transcript sails through.
+        let mut tools = Some(vec![tool("mcp__everything__echo")]);
+        let mut tc = None;
+        let mut msgs = transcript_with_tool_use();
+
+        let out = apply(
+            &mut tools,
+            &mut tc,
+            &mut msgs,
+            vec![denial("mcp__context7__resolve-library-id")],
+            Mode::Enforce,
+        );
+
+        assert_eq!(out.history.tool_uses, 1);
+        assert_eq!(out.history.tool_results, 1);
+        // The declarations were already clean and must be left exactly as they were.
+        assert_eq!(names_in(&tools), vec!["mcp__everything__echo".to_string()]);
+        let rendered = serde_json::to_string(&msgs).unwrap();
+        assert!(!rendered.contains("mcp__context7__resolve-library-id"));
     }
 
     #[test]
@@ -738,6 +1162,7 @@ mod tests {
         apply(
             &mut tools,
             &mut tc,
+            &mut [],
             vec![denial("mcp__a__x")],
             Mode::Enforce,
         );

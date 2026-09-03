@@ -696,14 +696,21 @@ pub async fn messages(
         key_id: identity.key_id,
         request_id: Some(request_id.clone()),
     };
-    let mcpgov_outcome =
-        crate::mcpgov::enforce(&mut body.tools, &mut body.tool_choice, &mcpgov_ctx).await;
+    let mcpgov_outcome = crate::mcpgov::enforce(
+        &mut body.tools,
+        &mut body.tool_choice,
+        &mut body.messages,
+        &mcpgov_ctx,
+    )
+    .await;
     if !mcpgov_outcome.is_noop() {
         tracing::info!(
             request_id = %request_id,
             removed = mcpgov_outcome.removed.len(),
             flagged = mcpgov_outcome.flagged.len(),
             tool_choice_reset = mcpgov_outcome.tool_choice_reset,
+            history_tool_uses = mcpgov_outcome.history.tool_uses,
+            history_tool_results = mcpgov_outcome.history.tool_results,
             "mcpgov: tool policy applied"
         );
     }

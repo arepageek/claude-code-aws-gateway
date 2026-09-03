@@ -235,6 +235,7 @@
     else if (act === 'server-status') window.mcpgovSetServer(name, status);
     else if (act === 'tool-status') window.mcpgovSetTool(name, status);
     else if (act === 'bulk') window.mcpgovBulk(name, status);
+    else if (act === 'enable-enforce') window.mcpgovEnableEnforce();
     else if (act === 'policy-edit') window.mcpgovEditPolicy(id);
     else if (act === 'policy-delete') {
       window.mcpgovDeletePolicy(id, el.getAttribute('data-label') || id);
@@ -283,6 +284,53 @@
     else if (state.tab === 'audit') el.innerHTML = renderAudit();
   }
 
+  /**
+   * Warns when the catalog says "denied" but the mode says "do nothing".
+   *
+   * Denying a server or tool writes a catalog row; it does not by itself change the
+   * enforcement mode. In any mode other than `enforce` those rows are inert, so the
+   * portal reports blocks that never happen and the client keeps calling the tool.
+   * That mismatch is silent and looks exactly like a broken filter, so it gets a loud
+   * banner and a one-click fix rather than a footnote.
+   *
+   * Returns '' when there is nothing to warn about.
+   */
+  function enforcementGapBanner() {
+    var s = state.summary;
+    if (!s) return '';
+    var sum = s.summary || {};
+    var gp = s.global_policy || {};
+    var mode = gp.mode || 'observe';
+    if (mode === 'enforce') return '';
+
+    var denials = (sum.tools_denied || 0) + (sum.servers_denied || 0) +
+      ((gp.deny_patterns || []).length);
+    if (denials === 0) return '';
+
+    var what = mode === 'observe'
+      ? 'recorded as "would block" and then sent through untouched'
+      : 'flagged in the audit trail and then sent through untouched';
+
+    return '<div style="display:flex;margin-bottom:16px;padding:10px 14px;' +
+      'background:var(--yellow-subtle);border:1px solid var(--yellow);' +
+      'border-radius:var(--radius);align-items:center;gap:10px;font-size:13px">' +
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--yellow)" ' +
+        'stroke-width="2" style="flex-shrink:0"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 ' +
+        '1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>' +
+        '<line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>' +
+      '<span style="flex:1;color:var(--yellow)">' +
+        '<strong>Nothing is being blocked.</strong> You have ' + fmtNum(denials) +
+        ' denial' + (denials === 1 ? '' : 's') + ' configured, but the mode is <strong>' +
+        esc(mode) + '</strong> \u2014 denied tools are ' + what + '.' +
+      '</span>' +
+      '<button class="btn btn-sm" data-act="enable-enforce" ' +
+        'style="background:var(--yellow-subtle);color:var(--yellow);' +
+        'border:1px solid var(--yellow);font-weight:600;white-space:nowrap">' +
+        'Switch to enforce' +
+      '</button>' +
+    '</div>';
+  }
+
   function renderSummary() {
     var s = state.summary;
     if (!s) return '<div class="oa-loading">Loading\u2026</div>';
@@ -290,7 +338,7 @@
     var gp = s.global_policy || {};
     var drops = s.buffer_drops || {};
 
-    var h = '';
+    var h = enforcementGapBanner();
 
     h += '<div class="card" style="margin-bottom:16px">' +
       '<div class="card-header"><strong>Current posture</strong></div>' +
@@ -367,7 +415,7 @@
       byServer[t.server_name].push(t);
     }
 
-    var h = '';
+    var h = enforcementGapBanner();
     for (var j = 0; j < state.servers.length; j++) {
       var srv = state.servers[j];
       var name = srv.server_name;
@@ -774,6 +822,36 @@
     } else {
       toast((res.error && res.error.message) || 'Failed to save policy', 'error');
     }
+  };
+
+  /**
+   * Flips the global policy to `enforce`, preserving every other field.
+   *
+   * The policies endpoint is a full upsert, so the current global policy is replayed
+   * with only the mode changed. Anything the summary does not carry keeps the server's
+   * default, which matches what the policy editor would send for a fresh global row.
+   */
+  window.mcpgovEnableEnforce = async function () {
+    var gp = (state.summary && state.summary.global_policy) || {};
+    if (!confirm('Switch the global policy to enforce?\n\n' +
+                 'Denied tools will be removed from requests instead of only being ' +
+                 'recorded. Clients lose access to them immediately.')) {
+      return;
+    }
+
+    var res = await api('PUT', '/admin/mcpgov/policies', {
+      scope: 'global',
+      scope_ref: null,
+      mode: 'enforce',
+      default_action: gp.default_action || 'allow',
+      applies_to: gp.applies_to || 'mcp_only',
+      allow_patterns: gp.allow_patterns || [],
+      deny_patterns: gp.deny_patterns || [],
+      enabled: true
+    });
+
+    if (res.policy) { toast('Enforcement enabled', 'success'); loadAll(); }
+    else toast((res.error && res.error.message) || 'Failed to enable enforcement', 'error');
   };
 
   window.mcpgovDeletePolicy = async function (id, label) {
