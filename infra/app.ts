@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as fs from 'fs';
 import * as path from 'path';
 import { GatewayStack } from './stack';
+import { DevboxStack } from './devbox-stack';
 
 const app = new cdk.App();
 
@@ -42,3 +43,15 @@ new GatewayStack(app, stackName, {
   cloudfrontFront:
     app.node.tryGetContext('cloudfrontFront') === 'true' || envConfig.cloudfront_front === true,
 });
+
+// Optional throwaway desktop for testing Claude Code against the gateway.
+// Its own stack, so `cdk destroy CCAG-devbox` cannot touch the gateway's database.
+// Deploy with: npx cdk deploy CCAG-devbox -c environment=prod -c devboxVpcId=vpc-...
+const devboxVpcId = app.node.tryGetContext('devboxVpcId') || envConfig.devbox_vpc_id;
+if (devboxVpcId) {
+  new DevboxStack(app, `${stackName}-devbox`, {
+    env: { account: envConfig.account_id, region: environments.region },
+    vpcId: devboxVpcId,
+    instanceType: app.node.tryGetContext('devboxInstanceType') || envConfig.devbox_instance_type,
+  });
+}

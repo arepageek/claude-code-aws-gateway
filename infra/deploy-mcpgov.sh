@@ -5,12 +5,14 @@
 set -euo pipefail
 
 export AWS_REGION=us-east-1
-DIGEST="${DIGEST:-sha256:f2c1c1bcf88ddfd218fb795dbbfeb9b0f1168f89b44694a71f9f958409b9bc09}"
+DIGEST="${DIGEST:-sha256:c09030cb3784e7bab06dbee0c86362dee32bb5f8b9fe97a429721da097945e4f}"
 
 cd "$(dirname "$0")"
 
 echo "=== deploying CCAG-prod (us-east-1, CloudFront front, digest ${DIGEST}) ==="
-npx cdk deploy \
+# Named explicitly: the app also synthesises CCAG-prod-devbox, and `cdk deploy` with
+# no target refuses to guess.
+npx cdk deploy CCAG-prod \
   -c environment=prod \
   -c imageDigest="$DIGEST" \
   --require-approval never \
