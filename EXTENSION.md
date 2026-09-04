@@ -35,6 +35,7 @@ migrations/900_mcp_governance.sql   Schema. Numbered 900 so it can never collide
                                    an upstream version number (upstream is at 012).
 src/mcpgov/mod.rs                  Types, public API, the enforce() entry point
 src/mcpgov/policy.rs               Pure engine: name parsing, globs, scope resolution
+src/mcpgov/response.rs             Response-side refusal (the enforcement boundary)
 src/mcpgov/store.rs                Database access
 src/mcpgov/cache.rs                In-memory cache + poll loop
 src/mcpgov/sink.rs                 Buffered discovery / audit writers
@@ -94,39 +95,76 @@ Two edits inside `pub async fn messages`:
 That window is stable by construction: it is the last point where the request still
 owns its Anthropic-shaped `tools` array.
 
-#### Why `messages` is passed too
+#### Why `messages` is passed too, and why the request side is not enough
 
-Enforcement has to police two surfaces, not one. This was found the hard way: with
-`context7` denied and the policy in `enforce`, the portal correctly reported blocks and
-the tool definition was correctly stripped — and Claude Code kept calling `context7`
-anyway.
+Request-side filtering cannot be made airtight. It took three attempts to accept that, so
+the reasoning is recorded here to stop anyone re-deriving it.
 
-The reason is that a tool has two paths into a request:
+**Attempt 1 — strip `tools[]`.** With `context7` denied and the policy in `enforce`, the
+portal reported blocks, the definition really was removed, and Claude Code kept calling
+`context7`. A continuing session had `tool_use` / `tool_result` pairs for the tool still in
+its transcript, and the model re-invoked it from that memory. The Anthropic API accepts a
+`tool_use` for an undeclared name rather than rejecting it, and the client executes the
+call because its MCP server is still connected locally. The leak was also
+self-sustaining: after the first strip the client stops re-declaring the tool, so a policy
+that reads only `tools[]` finds nothing to act on forever.
 
-1. its **definition**, in `tools[]`, and
-2. its **prior use**, as a `tool_use` / `tool_result` pair in `messages[]`.
+**Attempt 2 — also scrub `messages[]`.** So `enforce` now judges the union of the declared
+names and the names found in the transcript, and removes denied `tool_use` blocks along
+with the `tool_result` that answered them (both halves, or the API rejects the request for
+an unanswered call; a message emptied by the removal gets a placeholder text block, since
+empty `content` is also rejected). A real session *still* executed the tool.
 
-Strip only the definition and the first turn is protected. But the model also learns the
-tool exists from the transcript, and will keep emitting `tool_use` blocks for it from
-that memory — the Anthropic API accepts those blocks rather than rejecting an undeclared
-name. The client then executes the call, because its MCP server is still connected
-locally. Worse, the leak is self-sustaining: after the first strip the client stops
-re-declaring the tool, so a policy that only reads `tools[]` finds nothing to act on and
-the session keeps working indefinitely.
+**The actual cause.** A model will emit a `tool_use` block for any name it has reason to
+believe exists. Merely naming the tool in the system prompt is enough — and Claude Code
+does exactly that when it enumerates connected MCP servers. Verified against the live
+gateway: with `tools[]` clean and no history at all, a system prompt mentioning
+`mcp__context7__resolve-library-id` produced a `tool_use` for precisely that name. There is
+no finite set of request fields to sanitise, because the leak is the model's generative
+capacity rather than any one field.
 
-So the candidate set is the union of the declared names and the names found in the
-transcript, and `enforce` removes denied `tool_use` blocks along with the `tool_result`
-that answered them (both halves, or the API rejects the request for an unanswered call).
-A message emptied by that removal gets a placeholder text block, since empty `content` is
-also rejected. `observe` and `warn` leave the transcript byte-identical.
+**Attempt 3 — refuse on the way out.** See `src/mcpgov/response.rs`. That is what actually
+guarantees the call never reaches the client.
 
-Doing this request-side is what keeps the overlay small: intercepting `tool_use` on the
-way *back* would mean reassembling `partial_json` deltas and forking the streaming and
-non-streaming response builders.
+The request side is still worth keeping. It stops the model wanting the tool at all, which
+avoids burning a turn on a refusal, and it is where the audit trail and the catalog are
+fed. It is a cost optimisation and an observability hook, not the enforcement boundary.
+`observe` and `warn` leave the transcript byte-identical.
 
 Only declared names feed the catalog. A name in the transcript proves a past call, not a
 currently connected server, so recording it would resurrect catalog entries for tools a
 developer has since removed.
+
+#### Response-side refusal (3 more hooks in this file)
+
+The guard is built once per request, straight after `enforce`:
+
+```rust
+    let mcpgov_guard =
+        crate::mcpgov::response::guard_for(&mcpgov_ctx, &mcpgov_outcome.removed).await;
+```
+
+It is `None` unless policy is in `enforce` **and** something is deniable at all, so the
+common case adds one cache read and nothing else. It is `Clone` because endpoint failover
+retries the whole call and each attempt needs its own state machine.
+
+It is threaded as a trailing `Option<ResponseGuard>` argument through the three response
+builders — `handle_non_streaming`, `handle_streaming`, `handle_with_web_search` — and
+applied at **four** points, because there are four places a response is finished:
+
+| Where | Hook |
+| --- | --- |
+| `handle_non_streaming`, normal success | `mcpgov_refuse(&mut guard, &mut normalized, …)` before `Json(normalized)` |
+| `handle_non_streaming`, **beta-retry** success | the same call — this duplicate block is easy to miss, and without it a retried request bypasses enforcement |
+| `handle_with_web_search` final response | the same call before the `is_streaming` split; that path runs non-streaming internally, so one call covers both |
+| `handle_streaming` generator | `guard.on_stream_event(&mut normalized)` after `normalize_stream_event`, honouring `Drop` with `continue` and `ForwardThen` with a second `yield` |
+
+`request_id` is moved into the spend log before the response is assembled in both
+`handle_non_streaming` and `handle_with_web_search`, so each keeps a
+`request_id_for_mcpgov` clone.
+
+`src/api/mock_bedrock.rs` synthesises its own SSE for load testing and bypasses
+`handle_streaming` entirely, so it does not exercise these hooks.
 
 ### 2. `src/api/mod.rs` — mount the routes
 
@@ -283,9 +321,9 @@ CI in `build/${TARGETPLATFORM}/`.
 
 ## What is deliberately not implemented
 
-* **Response-side flagging in `warn` mode.** Warn records an audit event and logs; it
-  does not add a response header, because that would mean touching both the streaming
-  and non-streaming response builders. The audit log covers the use case.
+* **Response-side flagging in `warn` mode.** `warn` records an audit event and logs but
+  leaves the response alone; only `enforce` builds a response guard. The audit log covers
+  the use case, and a `warn` mode that altered responses would not be a warning.
 * **Argument-level policy.** Rules match tool *names*, not call *arguments*: you can deny
   `mcp__github__create_issue`, not "create_issue except in repo X". Argument-level rules
   are what AgentCore Gateway's Cedar policies do, and are the natural home for that if

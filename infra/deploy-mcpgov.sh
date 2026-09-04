@@ -5,7 +5,7 @@
 set -euo pipefail
 
 export AWS_REGION=us-east-1
-DIGEST="${DIGEST:-sha256:c09030cb3784e7bab06dbee0c86362dee32bb5f8b9fe97a429721da097945e4f}"
+DIGEST="${DIGEST:-sha256:d20ebf69c0743dee0308b83738903e714c4ce56bd8215f061e109657edbc5c4d}"
 
 cd "$(dirname "$0")"
 

@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub mod admin;
 pub mod cache;
 pub mod policy;
+pub mod response;
 pub mod sink;
 pub mod store;
 
