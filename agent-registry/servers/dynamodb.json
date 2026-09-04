@@ -1,0 +1,55 @@
+{
+  "name": "dynamodb",
+  "displayName": "AWS Dynamodb",
+  "description": "Design and operate Amazon DynamoDB tables. Official awslabs MCP server, run on demand with uvx awslabs.dynamodb-mcp-server@2.1.7 (PyPI).",
+  "recordVersion": "2.1.7",
+  "tags": {
+    "category": "data",
+    "profiles": "backend",
+    "transport": "stdio",
+    "vendor": "aws"
+  },
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "io.github.awslabs/dynamodb",
+    "title": "AWS dynamodb",
+    "description": "Design and operate Amazon DynamoDB tables",
+    "version": "2.1.7",
+    "websiteUrl": "https://github.com/awslabs/mcp/tree/main/src/dynamodb-mcp-server",
+    "repository": {
+      "url": "https://github.com/awslabs/mcp",
+      "source": "github",
+      "subfolder": "src/dynamodb-mcp-server"
+    },
+    "packages": [
+      {
+        "registryType": "pypi",
+        "registryBaseUrl": "https://pypi.org",
+        "identifier": "awslabs.dynamodb-mcp-server",
+        "version": "2.1.7",
+        "runtimeHint": "uvx",
+        "transport": {
+          "type": "stdio"
+        },
+        "environmentVariables": [
+          {
+            "name": "AWS_PROFILE",
+            "description": "AWS profile to use for credentials. Omit to use the default chain.",
+            "isRequired": false
+          },
+          {
+            "name": "AWS_REGION",
+            "description": "Region the server operates against.",
+            "default": "us-east-1",
+            "isRequired": false
+          },
+          {
+            "name": "FASTMCP_LOG_LEVEL",
+            "default": "ERROR",
+            "isRequired": false
+          }
+        ]
+      }
+    ]
+  }
+}

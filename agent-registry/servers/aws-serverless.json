@@ -1,0 +1,55 @@
+{
+  "name": "aws-serverless",
+  "displayName": "AWS Aws Serverless",
+  "description": "Build and deploy Lambda, API Gateway and SAM applications. Official awslabs MCP server, run on demand with uvx awslabs.aws-serverless-mcp-server@0.2.0 (PyPI).",
+  "recordVersion": "0.2.0",
+  "tags": {
+    "category": "compute",
+    "profiles": "backend",
+    "transport": "stdio",
+    "vendor": "aws"
+  },
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "io.github.awslabs/aws-serverless",
+    "title": "AWS aws-serverless",
+    "description": "Build and deploy Lambda, API Gateway and SAM applications",
+    "version": "0.2.0",
+    "websiteUrl": "https://github.com/awslabs/mcp/tree/main/src/aws-serverless-mcp-server",
+    "repository": {
+      "url": "https://github.com/awslabs/mcp",
+      "source": "github",
+      "subfolder": "src/aws-serverless-mcp-server"
+    },
+    "packages": [
+      {
+        "registryType": "pypi",
+        "registryBaseUrl": "https://pypi.org",
+        "identifier": "awslabs.aws-serverless-mcp-server",
+        "version": "0.2.0",
+        "runtimeHint": "uvx",
+        "transport": {
+          "type": "stdio"
+        },
+        "environmentVariables": [
+          {
+            "name": "AWS_PROFILE",
+            "description": "AWS profile to use for credentials. Omit to use the default chain.",
+            "isRequired": false
+          },
+          {
+            "name": "AWS_REGION",
+            "description": "Region the server operates against.",
+            "default": "us-east-1",
+            "isRequired": false
+          },
+          {
+            "name": "FASTMCP_LOG_LEVEL",
+            "default": "ERROR",
+            "isRequired": false
+          }
+        ]
+      }
+    ]
+  }
+}

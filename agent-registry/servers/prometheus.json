@@ -1,0 +1,55 @@
+{
+  "name": "prometheus",
+  "displayName": "AWS Prometheus",
+  "description": "Query Amazon Managed Prometheus with PromQL. Official awslabs MCP server, run on demand with uvx awslabs.prometheus-mcp-server@0.3.0 (PyPI).",
+  "recordVersion": "0.3.0",
+  "tags": {
+    "category": "observability",
+    "profiles": "sre",
+    "transport": "stdio",
+    "vendor": "aws"
+  },
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "io.github.awslabs/prometheus",
+    "title": "AWS prometheus",
+    "description": "Query Amazon Managed Prometheus with PromQL",
+    "version": "0.3.0",
+    "websiteUrl": "https://github.com/awslabs/mcp/tree/main/src/prometheus-mcp-server",
+    "repository": {
+      "url": "https://github.com/awslabs/mcp",
+      "source": "github",
+      "subfolder": "src/prometheus-mcp-server"
+    },
+    "packages": [
+      {
+        "registryType": "pypi",
+        "registryBaseUrl": "https://pypi.org",
+        "identifier": "awslabs.prometheus-mcp-server",
+        "version": "0.3.0",
+        "runtimeHint": "uvx",
+        "transport": {
+          "type": "stdio"
+        },
+        "environmentVariables": [
+          {
+            "name": "AWS_PROFILE",
+            "description": "AWS profile to use for credentials. Omit to use the default chain.",
+            "isRequired": false
+          },
+          {
+            "name": "AWS_REGION",
+            "description": "Region the server operates against.",
+            "default": "us-east-1",
+            "isRequired": false
+          },
+          {
+            "name": "FASTMCP_LOG_LEVEL",
+            "default": "ERROR",
+            "isRequired": false
+          }
+        ]
+      }
+    ]
+  }
+}

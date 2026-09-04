@@ -1,0 +1,27 @@
+{
+  "name": "agent-registry-infra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CDK app for a private MCP registry on AWS Agent Registry",
+  "author": "Andrés Aguilar <andiaa@amazon.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/antkawam/claude-code-aws-gateway.git",
+    "directory": "agent-registry/infra"
+  },
+  "scripts": {
+    "build": "tsc",
+    "cdk": "cdk"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.268.0",
+    "constructs": "^10.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.3.5",
+    "aws-cdk": "^2.268.0",
+    "ts-node": "^10.9.2",
+    "typescript": "~5.9.3"
+  }
+}

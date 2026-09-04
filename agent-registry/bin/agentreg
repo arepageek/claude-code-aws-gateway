@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+#
+# agentreg — day-2 operations for the private AWS Agent Registry.
+#
+# Author: Andrés Aguilar <andiaa@amazon.com>
+# SPDX-License-Identifier: MIT
+#
+# ## Why this exists
+#
+# AWS Agent Registry went GA on 2026-08-31 and, as of writing, neither the AWS CLI
+# (2.36.4) nor boto3 (1.41.0) ship the `agent-registry` service model. There is no
+# `aws agent-registry ...` command. CloudFormation can create records (that is what
+# infra/ does) but the lifecycle transitions — submit for approval, approve,
+# deprecate — are control-plane API calls with no declarative equivalent, and
+# `Status` is a read-only property.
+#
+# So this signs raw HTTPS requests with SigV4 via `curl --aws-sigv4`. Delete this
+# script the day `aws agent-registry-control` exists.
+#
+# Endpoints (both signed as service `agent-registry`):
+#   control plane  https://agent-registry-control.<region>.api.aws
+#   data plane     https://agent-registry.<region>.api.aws/registry/<id>/mcp
+#
+# Usage:
+#   agentreg list                     records and their status
+#   agentreg approve <recordId|all>   submit for approval, then approve
+#   agentreg deprecate <recordId>     stop it being discoverable
+#   agentreg search <query...>        natural-language search over APPROVED records
+#   agentreg tools                    list the tools the MCP endpoint exposes
+#   agentreg endpoint                 print the MCP endpoint URL
+#   agentreg connect                  print the Claude Code / Kiro config to use
+#
+set -euo pipefail
+
+REGION="${AWS_AGENTREG_REGION:-us-east-1}"
+STACK="${AWS_AGENTREG_STACK:-CCAG-AgentRegistry}"
+CONTROL_HOST="agent-registry-control.${REGION}.api.aws"
+DATA_HOST="agent-registry.${REGION}.api.aws"
+SIGV4="aws:amz:${REGION}:agent-registry"
+
+export AWS_REGION="$REGION"
+export AWS_DEFAULT_REGION="$REGION"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
+need aws
+need curl
+need python3
+
+# Credentials are exported into this shell only, never echoed. `curl --aws-sigv4`
+# needs the raw key pair; there is no way to hand it a profile name.
+load_creds() {
+  local exported
+  exported="$(aws configure export-credentials --format env 2>/dev/null)" \
+    || die "could not resolve AWS credentials (try: aws sso login, or set AWS_PROFILE)"
+  eval "$exported"
+  [ -n "${AWS_ACCESS_KEY_ID:-}" ] || die "no AWS_ACCESS_KEY_ID after export-credentials"
+}
+
+# Registry id: explicit override, else read it out of the CloudFormation stack so
+# the script needs no configuration in the normal case.
+resolve_registry() {
+  if [ -n "${AWS_AGENTREG_REGISTRY_ID:-}" ]; then
+    REGISTRY_ID="$AWS_AGENTREG_REGISTRY_ID"
+    return
+  fi
+  REGISTRY_ID="$(aws cloudformation describe-stacks --stack-name "$STACK" \
+    --query "Stacks[0].Outputs[?OutputKey=='RegistryId'].OutputValue" --output text 2>/dev/null)" \
+    || die "could not read RegistryId from stack $STACK"
+  [ -n "$REGISTRY_ID" ] && [ "$REGISTRY_ID" != "None" ] \
+    || die "stack $STACK has no RegistryId output; set AWS_AGENTREG_REGISTRY_ID"
+}
+
+# Run curl with the SigV4 credentials supplied on stdin as a config file rather
+# than on the command line.
+#
+# Two reasons. First, `--user KEY:SECRET` in argv is readable by any process on the
+# machine through `ps`, and it lands in shell traces. Second, `-K -` keeps the
+# secret out of this script's own `set -x` output if anyone debugs it.
+#
+# Conditionals use explicit `if` blocks, not `cond && append`: under `set -e` a
+# false test at the head of an `&&` list aborts the enclosing function before curl
+# ever runs, which shows up as an empty response and a confusing JSON parse error
+# downstream rather than as an error here.
+signed_curl() {
+  local config
+  config="user = \"${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}\""
+  curl -s -K - "$@" <<<"$config"
+}
+
+# Signed request against the control plane. api <METHOD> <PATH> [JSON_BODY]
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  local args=(-X "$method" "https://${CONTROL_HOST}${path}"
+              -H "Content-Type: application/json"
+              --aws-sigv4 "$SIGV4")
+  if [ -n "${AWS_SESSION_TOKEN:-}" ]; then
+    args+=(-H "X-Amz-Security-Token: ${AWS_SESSION_TOKEN}")
+  fi
+  if [ -n "$body" ]; then
+    args+=(-d "$body")
+  fi
+  signed_curl "${args[@]}"
+}
+
+# Signed JSON-RPC call against the registry's MCP endpoint (the data plane).
+mcp() {
+  local payload="$1"
+  local args=(-X POST "https://${DATA_HOST}/registry/${REGISTRY_ID}/mcp"
+              -H "Content-Type: application/json"
+              -H "Accept: application/json, text/event-stream"
+              --aws-sigv4 "$SIGV4"
+              -d "$payload")
+  if [ -n "${AWS_SESSION_TOKEN:-}" ]; then
+    args+=(-H "X-Amz-Security-Token: ${AWS_SESSION_TOKEN}")
+  fi
+  signed_curl "${args[@]}"
+}
+
+# Record ids come from the CloudFormation stack rather than a list API: the stack
+# is the source of truth for what this catalog created, and it avoids paginating.
+record_ids() {
+  aws cloudformation describe-stack-resources --stack-name "$STACK" \
+    --query "StackResources[?ResourceType=='AWS::AgentRegistry::RegistryRecord'].PhysicalResourceId" \
+    --output text | tr '\t' '\n' | sed 's|.*/record/||' | grep -v '^$'
+}
+
+cmd_list() {
+  printf '%-14s  %-16s  %-28s  %s\n' 'RECORD ID' 'STATUS' 'NAME' 'VERSION'
+  printf '%s\n' '--------------------------------------------------------------------------------'
+  local rid
+  for rid in $(record_ids); do
+    api GET "/registries/${REGISTRY_ID}/records/${rid}" | python3 -c "
+import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    print('  (unparseable response)'); sys.exit()
+print('%-14s  %-16s  %-28s  %s' % (
+    d.get('recordId','?'), d.get('status','?'),
+    (d.get('name') or '?')[:28], d.get('recordVersion','-')))
+"
+  done
+}
+
+# DRAFT records are invisible to consumers: the MCP endpoint only returns APPROVED
+# ones. A record therefore needs two transitions, and submit-for-approval may land
+# on APPROVED directly if the registry has auto-approval rules.
+approve_one() {
+  local rid="$1"
+  local out status
+  out="$(api POST "/registries/${REGISTRY_ID}/records/${rid}/submit-for-approval")"
+  status="$(printf '%s' "$out" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status','?'))" 2>/dev/null || echo '?')"
+
+  if [ "$status" = "PENDING_APPROVAL" ]; then
+    out="$(api PATCH "/registries/${REGISTRY_ID}/records/${rid}/status" \
+      '{"status":"APPROVED","statusReason":"Approved by agentreg from the committed catalog"}')"
+    status="$(printf '%s' "$out" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status','?'))" 2>/dev/null || echo '?')"
+  fi
+
+  if [ "$status" = "APPROVED" ]; then
+    echo "  ✓ $rid  APPROVED"
+  else
+    echo "  ✗ $rid  $status"
+    printf '      %s\n' "$(printf '%s' "$out" | head -c 200)"
+  fi
+}
+
+cmd_approve() {
+  local target="${1:-}"
+  [ -n "$target" ] || die "usage: agentreg approve <recordId|all>"
+  if [ "$target" = "all" ]; then
+    echo "approving every record in $STACK"
+    local rid
+    for rid in $(record_ids); do approve_one "$rid"; done
+  else
+    approve_one "$target"
+  fi
+}
+
+cmd_deprecate() {
+  local rid="${1:-}"
+  [ -n "$rid" ] || die "usage: agentreg deprecate <recordId>"
+  api PATCH "/registries/${REGISTRY_ID}/records/${rid}/status" \
+    "{\"status\":\"DEPRECATED\",\"statusReason\":\"${2:-Deprecated via agentreg}\"}" \
+    | python3 -m json.tool
+}
+
+# The JSON-RPC payloads are built by python from a *quoted* heredoc, and the query
+# travels in an environment variable. Building them inline with `python3 -c "..."`
+# does not survive the outer double quotes: the shell splits on the braces and
+# colons and the service rejects the fragments with "Invalid JSON-RPC version".
+cmd_search() {
+  [ $# -gt 0 ] || die "usage: agentreg search <query...>"
+  local payload
+  payload="$(SEARCH_Q="$*" python3 - <<'PY'
+import json, os
+print(json.dumps({
+    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {
+        "name": "search_discoverable_registry_records",
+        "arguments": {"searchQuery": os.environ["SEARCH_Q"], "maxResults": 20},
+    },
+}))
+PY
+)"
+  # Parsers are `python3 -c '...'`, never `python3 - <<HEREDOC`: with `-` the
+  # program itself arrives on stdin, so `sys.stdin` is the heredoc and the piped
+  # response is never read. Single quotes keep the shell out of the program.
+  mcp "$payload" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if "error" in d:
+    print("ERROR:", json.dumps(d["error"])[:400]); sys.exit(1)
+for block in d.get("result", {}).get("content", []):
+    text = block.get("text", "")
+    try:
+        rows = json.loads(text)
+    except Exception:
+        print(text); continue
+    if not isinstance(rows, list):
+        print(text); continue
+    print("%-28s  %-24s  %s" % ("NAME", "DISPLAY NAME", "RECORD ID"))
+    print("-" * 78)
+    for r in rows:
+        print("%-28s  %-24s  %s" % (
+            (r.get("name") or "?")[:28],
+            (r.get("displayName") or "")[:24],
+            r.get("recordId", "")))
+    print()
+    print("%d record(s)" % len(rows))
+'
+}
+
+cmd_tools() {
+  mcp '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if "error" in d:
+    print("ERROR:", json.dumps(d["error"])[:400]); sys.exit(1)
+for t in d.get("result", {}).get("tools", []):
+    print("  " + t["name"])
+    print("      " + (t.get("description") or "")[:130])
+'
+}
+
+cmd_endpoint() {
+  echo "https://${DATA_HOST}/registry/${REGISTRY_ID}/mcp"
+}
+
+cmd_connect() {
+  local url; url="$(cmd_endpoint)"
+  cat <<EOF
+The registry is configured with the AWS_IAM authorizer, so callers authenticate
+with SigV4. Claude Code speaks bearer tokens and OAuth, not SigV4, so it reaches
+the endpoint through AWS's signing proxy:
+
+  claude mcp add agent-registry -- \\
+    uvx mcp-proxy-for-aws@latest $url \\
+    --service agent-registry --region ${REGION}
+
+The caller's IAM principal needs:
+
+  agent-registry:InvokeRegistryMcp                  (initialize + tools/list)
+  agent-registry:SearchDiscoverableRegistryRecords  (search)
+  agent-registry:ListDiscoverableRegistryRecords
+  agent-registry:BatchGetDiscoverableRegistryRecord
+
+Attach the ConsumerPolicy from the stack outputs to grant exactly those.
+
+To let Claude Code connect natively with OAuth instead — no proxy, no AWS
+credentials on the laptop — the registry needs the CUSTOM_JWT authorizer and an
+OIDC provider. That is a create-only property, so it means replacing the registry:
+
+  AUTHORIZER_TYPE=CUSTOM_JWT JWT_DISCOVERY_URL=https://<idp>/.well-known/openid-configuration ./deploy.sh
+
+then:  claude mcp add --transport http agent-registry $url
+EOF
+}
+
+resolve_registry
+load_creds
+
+case "${1:-}" in
+  list)       shift; cmd_list "$@" ;;
+  approve)    shift; cmd_approve "$@" ;;
+  deprecate)  shift; cmd_deprecate "$@" ;;
+  search)     shift; cmd_search "$@" ;;
+  tools)      shift; cmd_tools "$@" ;;
+  endpoint)   shift; cmd_endpoint "$@" ;;
+  connect)    shift; cmd_connect "$@" ;;
+  ""|-h|--help|help)
+    sed -n '2,30p' "$0" | sed 's|^# \{0,1\}||'
+    ;;
+  *) die "unknown command: $1 (try: agentreg help)" ;;
+esac

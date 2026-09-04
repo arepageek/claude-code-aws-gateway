@@ -1,0 +1,21 @@
+# The repository root .gitignore cannot cover this directory: its CDK patterns
+# ("infra/cdk.out/", "infra/package-lock.json") contain a slash, which anchors them
+# to the root, so they match /infra/... only and not agent-registry/infra/...
+# Hence a second .gitignore here.
+
+# Deploy outputs. Contains the live registry id, the account id, and resource ARNs.
+infra/outputs.json
+
+# Synthesized templates. Embed the account id and the ARNs/role names of whatever
+# was passed as -c consumerRoles.
+infra/cdk.out/
+infra/cdk.context.json
+
+infra/node_modules/
+infra/dist/
+
+# Mirrors the root convention of not tracking lock files. If you would rather have
+# reproducible installs, drop this line and change deploy.sh to use `npm ci`.
+infra/package-lock.json
+
+.DS_Store

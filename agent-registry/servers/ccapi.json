@@ -1,0 +1,55 @@
+{
+  "name": "ccapi",
+  "displayName": "AWS Ccapi",
+  "description": "Manage any AWS resource through the Cloud Control API. Official awslabs MCP server, run on demand with uvx awslabs.ccapi-mcp-server@1.0.18 (PyPI).",
+  "recordVersion": "1.0.18",
+  "tags": {
+    "category": "iac",
+    "profiles": "platform",
+    "transport": "stdio",
+    "vendor": "aws"
+  },
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "io.github.awslabs/ccapi",
+    "title": "AWS ccapi",
+    "description": "Manage any AWS resource through the Cloud Control API",
+    "version": "1.0.18",
+    "websiteUrl": "https://github.com/awslabs/mcp/tree/main/src/ccapi-mcp-server",
+    "repository": {
+      "url": "https://github.com/awslabs/mcp",
+      "source": "github",
+      "subfolder": "src/ccapi-mcp-server"
+    },
+    "packages": [
+      {
+        "registryType": "pypi",
+        "registryBaseUrl": "https://pypi.org",
+        "identifier": "awslabs.ccapi-mcp-server",
+        "version": "1.0.18",
+        "runtimeHint": "uvx",
+        "transport": {
+          "type": "stdio"
+        },
+        "environmentVariables": [
+          {
+            "name": "AWS_PROFILE",
+            "description": "AWS profile to use for credentials. Omit to use the default chain.",
+            "isRequired": false
+          },
+          {
+            "name": "AWS_REGION",
+            "description": "Region the server operates against.",
+            "default": "us-east-1",
+            "isRequired": false
+          },
+          {
+            "name": "FASTMCP_LOG_LEVEL",
+            "default": "ERROR",
+            "isRequired": false
+          }
+        ]
+      }
+    ]
+  }
+}

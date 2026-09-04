@@ -1,0 +1,32 @@
+{
+  "name": "aws-knowledge",
+  "displayName": "AWS Knowledge",
+  "description": "Fully managed remote MCP server for official AWS content: documentation, What's New posts, blogs, getting-started material, architectural references, Well-Architected guidance, and regional availability of AWS APIs and CloudFormation resources. Requires no AWS account and nothing to install, so it is the recommended starting point for any developer.",
+  "recordVersion": "1.0.0",
+  "tags": {
+    "category": "core",
+    "profiles": "default",
+    "transport": "remote",
+    "vendor": "aws"
+  },
+  "sourceUrl": "https://knowledge-mcp.global.api.aws",
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "io.github.awslabs/aws-knowledge",
+    "title": "AWS Knowledge",
+    "description": "Official AWS docs, blogs, Well-Architected guidance and regional availability",
+    "version": "1.0.0",
+    "websiteUrl": "https://github.com/awslabs/mcp/tree/main/src/aws-knowledge-mcp-server",
+    "repository": {
+      "url": "https://github.com/awslabs/mcp",
+      "source": "github",
+      "subfolder": "src/aws-knowledge-mcp-server"
+    },
+    "remotes": [
+      {
+        "type": "streamable-http",
+        "url": "https://knowledge-mcp.global.api.aws"
+      }
+    ]
+  }
+}

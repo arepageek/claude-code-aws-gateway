@@ -1,0 +1,55 @@
+{
+  "name": "well-architected-security",
+  "displayName": "AWS Well Architected Security",
+  "description": "Review workloads against Well-Architected security guidance. Official awslabs MCP server, run on demand with uvx awslabs.well-architected-security-mcp-server@0.2.0 (PyPI).",
+  "recordVersion": "0.2.0",
+  "tags": {
+    "category": "security",
+    "profiles": "security",
+    "transport": "stdio",
+    "vendor": "aws"
+  },
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "io.github.awslabs/well-architected-security",
+    "title": "AWS well-architected-security",
+    "description": "Review workloads against Well-Architected security guidance",
+    "version": "0.2.0",
+    "websiteUrl": "https://github.com/awslabs/mcp/tree/main/src/well-architected-security-mcp-server",
+    "repository": {
+      "url": "https://github.com/awslabs/mcp",
+      "source": "github",
+      "subfolder": "src/well-architected-security-mcp-server"
+    },
+    "packages": [
+      {
+        "registryType": "pypi",
+        "registryBaseUrl": "https://pypi.org",
+        "identifier": "awslabs.well-architected-security-mcp-server",
+        "version": "0.2.0",
+        "runtimeHint": "uvx",
+        "transport": {
+          "type": "stdio"
+        },
+        "environmentVariables": [
+          {
+            "name": "AWS_PROFILE",
+            "description": "AWS profile to use for credentials. Omit to use the default chain.",
+            "isRequired": false
+          },
+          {
+            "name": "AWS_REGION",
+            "description": "Region the server operates against.",
+            "default": "us-east-1",
+            "isRequired": false
+          },
+          {
+            "name": "FASTMCP_LOG_LEVEL",
+            "default": "ERROR",
+            "isRequired": false
+          }
+        ]
+      }
+    ]
+  }
+}
